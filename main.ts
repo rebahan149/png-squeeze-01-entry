@@ -269,77 +269,153 @@ for (let i = 0; i < 256; i++) signedAbs[i] = i < 128 ? i : 256 - i;
 
 type Choice = number | 'minsum' | 'entropy' | 'pairs';
 
-/** The filtered stream of a plan under one filter choice. */
-function filterStream(plan: Plan, height: number, choice: Choice): Uint8Array {
+/**
+ * Every screened stream of a plan, in the screening order encodeImage
+ * weighs them. One pass over the rows computes all five filters per row
+ * (their bytes feed the fixed streams and the three adaptive scores), so
+ * the streams are byte for byte the ones filterStream built one at a
+ * time: same per-row scores, same strict-first-minimum choice.
+ */
+function filterStreams(plan: Plan, height: number): { choice: Choice; stream: Uint8Array }[] {
   const { pixels, rowBytes, bpp } = plan;
-  const out = new Uint8Array((rowBytes + 1) * height);
-  const cand = new Uint8Array(rowBytes);
-  const hist = new Int32Array(256);
-  const pairSeen = new Uint32Array(65536);
-  let pairStamp = 0;
+  const palette = plan.colorType === 3;
+  const outLen = (rowBytes + 1) * height;
+  const sFixed0 = new Uint8Array(outLen);
+  const sFixed2 = palette ? null : new Uint8Array(outLen);
+  const sFixed4 = palette ? null : new Uint8Array(outLen);
+  const sMinsum = new Uint8Array(outLen);
+  const sEntropy = palette ? null : new Uint8Array(outLen);
+  const sPairs = palette ? null : new Uint8Array(outLen);
+  const cand: Uint8Array[] = [
+    new Uint8Array(rowBytes),
+    new Uint8Array(rowBytes),
+    new Uint8Array(rowBytes),
+    new Uint8Array(rowBytes),
+    new Uint8Array(rowBytes),
+  ];
+  const sumAbs = new Float64Array(5);
+  const hist = new Int32Array(256 * 5);
+  const pairSeen: Uint32Array[] = [];
+  for (let f = 0; f < 5; f++) pairSeen.push(new Uint32Array(65536));
+  const pairStamp = new Int32Array(5);
+  const pairScore = new Float64Array(5);
+  const entScore = new Float64Array(5);
   for (let yy = 0; yy < height; yy++) {
     const rowOff = yy * rowBytes;
     const upOff = rowOff - rowBytes;
     const outOff = yy * (rowBytes + 1);
-    if (typeof choice === 'number') {
-      out[outOff] = choice;
-      for (let x = 0; x < rowBytes; x++) {
-        out[outOff + 1 + x] = (pixels[rowOff + x] - predict(choice, pixels, rowOff, upOff, x, bpp, yy)) & 0xff;
+    sumAbs.fill(0);
+    pairScore.fill(0);
+    if (sEntropy) hist.fill(0);
+    for (let f = 0; f < 5; f++) pairStamp[f]++;
+    const c0 = cand[0];
+    const c1 = cand[1];
+    const c2 = cand[2];
+    const c3 = cand[3];
+    const c4 = cand[4];
+    for (let x = 0; x < rowBytes; x++) {
+      const v = pixels[rowOff + x];
+      const left = x >= bpp ? pixels[rowOff + x - bpp] : 0;
+      const up = yy > 0 ? pixels[upOff + x] : 0;
+      const upLeft = yy > 0 && x >= bpp ? pixels[upOff + x - bpp] : 0;
+      const d0 = v;
+      const d1 = (v - left) & 0xff;
+      const d2 = (v - up) & 0xff;
+      const d3 = (v - ((left + up) >> 1)) & 0xff;
+      const pp = left + up - upLeft;
+      const pa = Math.abs(pp - left);
+      const pb = Math.abs(pp - up);
+      const pc = Math.abs(pp - upLeft);
+      const d4 = (v - (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft)) & 0xff;
+      c0[x] = d0;
+      c1[x] = d1;
+      c2[x] = d2;
+      c3[x] = d3;
+      c4[x] = d4;
+      sumAbs[0] += signedAbs[d0];
+      sumAbs[1] += signedAbs[d1];
+      sumAbs[2] += signedAbs[d2];
+      sumAbs[3] += signedAbs[d3];
+      sumAbs[4] += signedAbs[d4];
+      if (sEntropy) {
+        hist[d0]++;
+        hist[256 + d1]++;
+        hist[512 + d2]++;
+        hist[768 + d3]++;
+        hist[1024 + d4]++;
       }
-      continue;
-    }
-    let bestFilter = 0;
-    let bestScore = Infinity;
-    let bestBytes: Uint8Array | null = null;
-    for (let f = 0; f <= 4; f++) {
-      let score = 0;
-      if (choice === 'entropy') hist.fill(0);
-      if (choice === 'pairs') pairStamp++;
-      for (let x = 0; x < rowBytes; x++) {
-        const d = (pixels[rowOff + x] - predict(f, pixels, rowOff, upOff, x, bpp, yy)) & 0xff;
-        cand[x] = d;
-        if (choice === 'minsum') score += signedAbs[d];
-        else if (choice === 'entropy') hist[d]++;
-        else if (x > 0) {
-          const pair = (cand[x - 1] << 8) | d;
-          if (pairSeen[pair] !== pairStamp) {
-            pairSeen[pair] = pairStamp;
-            score++;
-          }
+      if (sPairs && x > 0) {
+        let pair = (c0[x - 1] << 8) | d0;
+        if (pairSeen[0][pair] !== pairStamp[0]) {
+          pairSeen[0][pair] = pairStamp[0];
+          pairScore[0]++;
+        }
+        pair = (c1[x - 1] << 8) | d1;
+        if (pairSeen[1][pair] !== pairStamp[1]) {
+          pairSeen[1][pair] = pairStamp[1];
+          pairScore[1]++;
+        }
+        pair = (c2[x - 1] << 8) | d2;
+        if (pairSeen[2][pair] !== pairStamp[2]) {
+          pairSeen[2][pair] = pairStamp[2];
+          pairScore[2]++;
+        }
+        pair = (c3[x - 1] << 8) | d3;
+        if (pairSeen[3][pair] !== pairStamp[3]) {
+          pairSeen[3][pair] = pairStamp[3];
+          pairScore[3]++;
+        }
+        pair = (c4[x - 1] << 8) | d4;
+        if (pairSeen[4][pair] !== pairStamp[4]) {
+          pairSeen[4][pair] = pairStamp[4];
+          pairScore[4]++;
         }
       }
-      if (choice === 'entropy') {
-        score = 0;
+    }
+    // Winners per score, filters in order, first strict minimum.
+    let bestMin = 0;
+    for (let f = 1; f < 5; f++) if (sumAbs[f] < sumAbs[bestMin]) bestMin = f;
+    sFixed0[outOff] = 0;
+    sFixed0.set(c0, outOff + 1);
+    sMinsum[outOff] = bestMin;
+    sMinsum.set(cand[bestMin], outOff + 1);
+    if (!palette) {
+      (sFixed2 as Uint8Array)[outOff] = 2;
+      (sFixed2 as Uint8Array).set(c2, outOff + 1);
+      (sFixed4 as Uint8Array)[outOff] = 4;
+      (sFixed4 as Uint8Array).set(c4, outOff + 1);
+      for (let f = 0; f < 5; f++) {
+        let score = 0;
+        const base = f * 256;
         for (let s = 0; s < 256; s++) {
-          const c = hist[s];
+          const c = hist[base + s];
           if (c > 0) score -= c * Math.log2(c);
         }
+        entScore[f] = score;
       }
-      if (score < bestScore) {
-        bestScore = score;
-        bestFilter = f;
-        bestBytes = cand.slice();
-      }
+      let bestEnt = 0;
+      for (let f = 1; f < 5; f++) if (entScore[f] < entScore[bestEnt]) bestEnt = f;
+      (sEntropy as Uint8Array)[outOff] = bestEnt;
+      (sEntropy as Uint8Array).set(cand[bestEnt], outOff + 1);
+      let bestPair = 0;
+      for (let f = 1; f < 5; f++) if (pairScore[f] < pairScore[bestPair]) bestPair = f;
+      (sPairs as Uint8Array)[outOff] = bestPair;
+      (sPairs as Uint8Array).set(cand[bestPair], outOff + 1);
     }
-    out[outOff] = bestFilter;
-    out.set(bestBytes as Uint8Array, outOff + 1);
+  }
+  const out: { choice: Choice; stream: Uint8Array }[] = [
+    { choice: 0, stream: sFixed0 },
+  ];
+  if (!palette) {
+    out.push({ choice: 2, stream: sFixed2 as Uint8Array });
+    out.push({ choice: 4, stream: sFixed4 as Uint8Array });
+  }
+  out.push({ choice: 'minsum', stream: sMinsum });
+  if (!palette) {
+    out.push({ choice: 'entropy', stream: sEntropy as Uint8Array });
+    out.push({ choice: 'pairs', stream: sPairs as Uint8Array });
   }
   return out;
-}
-
-function predict(f: number, pixels: Uint8Array, rowOff: number, upOff: number, x: number, bpp: number, yy: number): number {
-  if (f === 0) return 0;
-  const left = x >= bpp ? pixels[rowOff + x - bpp] : 0;
-  if (f === 1) return left;
-  const up = yy > 0 ? pixels[upOff + x] : 0;
-  if (f === 2) return up;
-  const upLeft = yy > 0 && x >= bpp ? pixels[upOff + x - bpp] : 0;
-  if (f === 3) return (left + up) >> 1;
-  const pp = left + up - upLeft;
-  const pa = Math.abs(pp - left);
-  const pb = Math.abs(pp - up);
-  const pc = Math.abs(pp - upLeft);
-  return pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
 }
 
 // ------------------------------------------------------------------ write
@@ -416,6 +492,9 @@ for (let ml = 0; ml <= 258; ml++) {
   }
   LEN_CANDS.push(list);
 }
+// Whether a length is the top of its length-symbol range (or 258).
+const LEN_TOP = new Uint8Array(259);
+for (let l = 3; l <= 258; l++) LEN_TOP[l] = l === 258 || LEN_SYM[l + 1] !== LEN_SYM[l] ? 1 : 0;
 
 /** Length-limited Huffman code lengths by package-merge (freq 0 -> 0). */
 function codeLengths(freq: ArrayLike<number>, maxLen: number): Int32Array {
@@ -487,29 +566,53 @@ interface Parse {
   choiceDist: Int32Array;
 }
 
-/** Length of data[j..] against data[i..], at most maxLen; compares stop at cap unless reached. */
-function matchLen(data: Uint8Array, j: number, i: number, maxLen: number, cap: number): number {
+/**
+ * The candidate search of one parse, recorded for the next: per position,
+ * the raw (distance, length) candidates the hash-chain walk found, packed
+ * as (dist << 9) | len. The search reads only the data, never the costs,
+ * so a second parse over the same data finds the same lists and can
+ * replay this recording instead of walking the chains again.
+ */
+interface CandCache {
+  counts: Uint8Array;
+  packed: Int32Array;
+  used: number;
+}
+
+/**
+ * Length of data[j..] against data[i..], at most maxLen; compares stop at
+ * cap unless reached. Four bytes at a time through a DataView (equality
+ * does not care about endianness); the tail is finished byte by byte, so
+ * the result is the same length the byte loop returns.
+ */
+function matchLen(data: Uint8Array, dv: DataView, j: number, i: number, maxLen: number, cap: number): number {
   let len = 0;
   const first = Math.min(maxLen, cap);
+  while (len + 4 <= first && dv.getUint32(j + len) === dv.getUint32(i + len)) len += 4;
   while (len < first && data[j + len] === data[i + len]) len++;
   if (len < first) return len;
+  while (len + 4 <= maxLen && dv.getUint32(j + len) === dv.getUint32(i + len)) len += 4;
   while (len < maxLen && data[j + len] === data[i + len]) len++;
   return len;
 }
 
 /** One shortest-path parse of data under the given per-symbol bit costs. */
-function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64Array, distCost: Float64Array, chainLimit: number, maxCand: number): Parse {
+function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64Array, distCost: Float64Array, chainLimit: number, maxCand: number, cache: CandCache | null, record: boolean): Parse {
   const n = data.length;
+  const dv = new DataView(data.buffer, data.byteOffset, data.length);
   const cost = new Float64Array(n + 1).fill(Infinity);
   const choiceLen = new Int32Array(n + 1);
   const choiceDist = new Int32Array(n + 1);
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(n).fill(-1);
+  const walking = record || cache === null;
+  const head = walking ? new Int32Array(HASH_SIZE).fill(-1) : null;
+  const prev = walking ? new Int32Array(n).fill(-1) : null;
   const candDist = new Int32Array(maxCand + 1);
   const candLen = new Int32Array(maxCand + 1);
+  const candDc = new Float64Array(maxCand + 1);
   cost[0] = 0;
   let contDist = 0; // the previous position's longest match, continued
   let contLen = 0;
+  let readPtr = 0; // replay position in the recorded candidates
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
     if (ci === Infinity) continue;
@@ -519,19 +622,28 @@ function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64A
       cost[i + 1] = lc;
       choiceLen[i + 1] = 0;
     }
-    // Match candidates from the hash chain at i.
+    // Match candidates: walked from the hash chain at i (and recorded),
+    // or replayed from the recording of an identical earlier search.
     if (i + 3 <= n) {
-      const hash = (((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 0x9e3779b1 >>> (32 - HASH_BITS)) & (HASH_SIZE - 1);
       let ncand = 0;
+      if (!walking && cache !== null) {
+        ncand = cache.counts[i];
+        for (let c = 0; c < ncand; c++) {
+          const packed = cache.packed[readPtr++];
+          candDist[c] = packed >>> 9;
+          candLen[c] = packed & 511;
+        }
+      } else {
+      const hash = (((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 0x9e3779b1 >>> (32 - HASH_BITS)) & (HASH_SIZE - 1);
       let longDist = 0;
       let longLen = 2;
       const maxPossible = Math.min(258, n - i);
       // Continuation: the previous position's longest match, one shorter,
-      // is guaranteed at the same distance; extend it while bytes agree.
+      // is guaranteed at the same distance; matchLen extends it (its
+      // first contLen bytes are known to agree, which only speeds the
+      // compares — the length it returns is the true one).
       if (contLen >= 4 && contDist <= i) {
-        let len = contLen - 1;
-        if (len > maxPossible) len = maxPossible;
-        while (len < maxPossible && data[i + len] === data[i - contDist + len]) len++;
+        const len = matchLen(data, dv, i - contDist, i, maxPossible, contLen);
         if (len >= 3) {
           candDist[ncand] = contDist;
           candLen[ncand] = len;
@@ -552,7 +664,7 @@ function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64A
         }
         // Only a longer match than the best so far can improve on it; cap
         // the comparison there and finish it only when the cap is reached.
-        const len = matchLen(data, j, i, maxPossible, longLen + 1);
+        const len = matchLen(data, dv, j, i, maxPossible, longLen + 1);
         if (len >= 3) {
           if (len > longLen) {
             longLen = len;
@@ -579,9 +691,56 @@ function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64A
           ncand++;
         }
       }
+      // Record the raw candidate list for a later parse to replay.
+      if (cache !== null) {
+        if (cache.used + ncand > cache.packed.length) {
+          let cap = cache.packed.length * 2;
+          while (cap < cache.used + ncand) cap *= 2;
+          const grown = new Int32Array(cap);
+          grown.set(cache.packed);
+          cache.packed = grown;
+        }
+        cache.counts[i] = ncand;
+        for (let c = 0; c < ncand; c++) {
+          cache.packed[cache.used++] = (candDist[c] << 9) | candLen[c];
+        }
+      }
+      contDist = longDist;
+      contLen = longLen;
+      // Insert i into the chain for later positions.
+      (prev as Int32Array)[i] = (head as Int32Array)[hash];
+      (head as Int32Array)[hash] = i;
+      }
+      // Drop candidates an earlier candidate dominates: with a length at
+      // least as long and a distance cost no higher, the earlier one
+      // makes every relaxation the later one could, at the same or a
+      // lower cost, and wins ties by coming first. The one length the
+      // longer candidate does not offer is the shorter one's own length
+      // when it stops mid-range, so domination needs that length to be
+      // a range top or the lengths equal. The parse is unchanged.
+      let nkept = 0;
       for (let c = 0; c < ncand; c++) {
         const dist = candDist[c];
-        const dc = distCost[DIST_SYM[dist]] + DIST_EXTRA[DIST_SYM[dist]];
+        const dsym = DIST_SYM[dist];
+        const dc = distCost[dsym] + DIST_EXTRA[dsym];
+        const len = candLen[c];
+        let dominated = false;
+        for (let a = 0; a < nkept; a++) {
+          if (candLen[a] >= len && candDc[a] <= dc && (candLen[a] === len || LEN_TOP[len] === 1)) {
+            dominated = true;
+            break;
+          }
+        }
+        if (!dominated) {
+          candDist[nkept] = dist;
+          candLen[nkept] = len;
+          candDc[nkept] = dc;
+          nkept++;
+        }
+      }
+      for (let c = 0; c < nkept; c++) {
+        const dist = candDist[c];
+        const dc = candDc[c];
         const lens = LEN_CANDS[candLen[c]];
         for (let li = 0; li < lens.length; li++) {
           const len = lens[li];
@@ -593,11 +752,6 @@ function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64A
           }
         }
       }
-      contDist = longDist;
-      contLen = longLen;
-      // Insert i into the chain for later positions.
-      prev[i] = head[hash];
-      head[hash] = i;
     } else {
       contDist = 0;
       contLen = 0;
@@ -821,13 +975,17 @@ function optimalDeflate(data: Uint8Array): Uint8Array {
   const distFreq = new Int32Array(30);
   parseHistograms(data, greedy, litFreq, distFreq);
   let costs = costsOf(litFreq, distFreq);
-  let parse = optimalParse(data, costs.litCost, costs.lenCost, costs.distCost, chainLimit, maxCand);
+  // The first parse records its candidate search; the second parse's
+  // search over the same data would find the same candidates, so it
+  // replays the recording and spends its time on the pricing alone.
+  const cache: CandCache = { counts: new Uint8Array(n), packed: new Int32Array(1 << 16), used: 0 };
+  let parse = optimalParse(data, costs.litCost, costs.lenCost, costs.distCost, chainLimit, maxCand, cache, true);
   if (n <= 3_000_000) {
     // A second pass under the refitted model (skipped for the largest
     // streams, where one pass already runs long).
     parseHistograms(data, parse, litFreq, distFreq);
     costs = costsOf(litFreq, distFreq);
-    parse = optimalParse(data, costs.litCost, costs.lenCost, costs.distCost, chainLimit, maxCand);
+    parse = optimalParse(data, costs.litCost, costs.lenCost, costs.distCost, chainLimit, maxCand, cache, false);
   }
   const raw = emitBlock(data, parse);
   const out = new Uint8Array(raw.length + 6);
@@ -845,6 +1003,7 @@ function optimalDeflate(data: Uint8Array): Uint8Array {
 /** Greedy longest-match parse, used only to fit the first cost model. */
 function greedyParse(data: Uint8Array, chainLimit: number): Parse {
   const n = data.length;
+  const dv = new DataView(data.buffer, data.byteOffset, data.length);
   const choiceLen = new Int32Array(n + 1);
   const choiceDist = new Int32Array(n + 1);
   const head = new Int32Array(HASH_SIZE).fill(-1);
@@ -862,7 +1021,7 @@ function greedyParse(data: Uint8Array, chainLimit: number): Parse {
         steps++;
         const dist = i - j;
         if (dist > 32768) break;
-        const len = matchLen(data, j, i, maxPossible, bestLen + 1);
+        const len = matchLen(data, dv, j, i, maxPossible, bestLen + 1);
         if (len >= 3 && len > bestLen) {
           bestLen = len;
           bestDist = dist;
@@ -905,10 +1064,7 @@ function encodeImage(width: number, height: number, rgba: Uint8Array): Uint8Arra
   let bestStream: Uint8Array | null = null;
   let bestWeight = Infinity;
   for (const plan of plans) {
-    const choices: Choice[] =
-      plan.colorType === 3 ? [0, 'minsum'] : [0, 2, 4, 'minsum', 'entropy', 'pairs'];
-    for (const choice of choices) {
-      const stream = filterStream(plan, height, choice);
+    for (const { stream } of filterStreams(plan, height)) {
       const weight = deflateSync(stream, { level: SCREEN_LEVEL }).length + plan.chunkBytes;
       if (weight < bestWeight) {
         bestWeight = weight;
